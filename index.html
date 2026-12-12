@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Buzzer</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<style>
+:root{--green:#00c853;--dim:#8a8a8a;--line:#333}
+html,body{height:100%;margin:0}
+body{background:#000;color:#fff;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;transition:background .08s;-webkit-user-select:none;user-select:none;touch-action:manipulation;-webkit-tap-highlight-color:transparent;overflow:hidden;padding:env(safe-area-inset-top,0px) 0 env(safe-area-inset-bottom,0px)}
+body.win{background:var(--green);color:#000}
+main{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:20px;box-sizing:border-box;text-align:center}
+[hidden]{display:none!important}
+h1{margin:0 0 6px;font-size:2rem}
+input{font:inherit;font-size:1.1rem;padding:12px 14px;border-radius:10px;border:1px solid var(--line);background:#111;color:#fff;width:min(280px,100%);box-sizing:border-box;text-align:center;-webkit-user-select:text;user-select:text}
+button{font:inherit;font-size:1rem;padding:12px 18px;border-radius:10px;border:1px solid var(--line);background:#1b1b1b;color:#fff;min-width:140px}
+button.main{background:var(--green);color:#000;border-color:var(--green);font-weight:600}
+.row{display:flex;gap:10px;flex-wrap:wrap;justify-content:center}
+#game{justify-content:space-between}
+#bar{width:100%;display:flex;justify-content:space-between;align-items:center;gap:8px}
+#bar button{min-width:0;padding:8px 14px;font-size:.9rem}
+body.win #bar button{background:rgba(0,0,0,.15);border-color:rgba(0,0,0,.3);color:#000}
+#code{font-weight:700;letter-spacing:.2em}
+#msg{font-size:clamp(1.8rem,9vw,3.4rem);font-weight:800;line-height:1.1}
+.dim{color:var(--dim);font-size:.9rem}
+body.win .dim{color:rgba(0,0,0,.6)}
+#err{color:#ff6b6b;min-height:1.2em;font-size:.9rem}
+</style>
+</head>
+<body>
+<main id="lobby">
+  <h1>Buzzer</h1>
+  <input id="name" placeholder="Tu nombre" maxlength="20" autocomplete="off">
+  <input id="codeIn" placeholder="Código de sala" maxlength="8" autocomplete="off" autocapitalize="characters">
+  <div class="row">
+    <button class="main" id="join">Entrar</button>
+    <button id="create">Crear sala nueva</button>
+  </div>
+  <div id="err"></div>
+  <div class="dim">Todos entran con el mismo código.<br>El primero en tocar se pone en verde.</div>
+</main>
+
+<main id="game" hidden>
+  <div id="bar">
+    <span>Sala <span id="code"></span> · <span id="count">1</span> 👤</span>
+    <span class="row"><button id="reset">Reiniciar ronda</button><button id="leave">Salir</button></span>
+  </div>
+  <div>
+    <div id="msg">Tocá la pantalla</div>
+    <div class="dim" id="sub"></div>
+  </div>
+  <div class="dim" id="note">Conectando…</div>
+</main>
+
+<script>
+(function(){
+  var $=function(id){return document.getElementById(id)};
+  var store={get:function(k){try{return localStorage.getItem(k)}catch(e){return null}},set:function(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
+  var myId=store.get('buzz-id');
+  if(!myId){myId=Math.random().toString(36).slice(2,10)+Date.now().toString(36);store.set('buzz-id',myId)}
+  $('name').value=store.get('buzz-name')||'';
+
+  var ws=null,code='',myName='',inRoom=false,connected=false,ready=false,retry=0,retryTimer=null;
+  var state={round:0,winnerId:null,winnerName:''};
+
+  // Sonido
+  var ctx=null;
+  function unlock(){try{ctx=ctx||new(window.AudioContext||window.webkitAudioContext)();if(ctx.state!=='running')ctx.resume()}catch(e){}}
+  function tone(f,s,d,type,v){
+    if(!ctx)return;
+    var o=ctx.createOscillator(),g=ctx.createGain(),t=ctx.currentTime+s;
+    o.type=type;o.frequency.value=f;
+    g.gain.setValueAtTime(0.0001,t);g.gain.exponentialRampToValueAtTime(v,t+0.01);g.gain.exponentialRampToValueAtTime(0.0001,t+d);
+    o.connect(g);g.connect(ctx.destination);o.start(t);o.stop(t+d+0.05);
+  }
+  function sndWin(){tone(880,0,.18,'triangle',.6);tone(1320,.12,.45,'triangle',.6)}
+  function sndLose(){tone(150,0,.4,'sawtooth',.25)}
+  function vib(p){try{navigator.vibrate&&navigator.vibrate(p)}catch(e){}}
+
+  function render(){
+    var won=state.winnerId===myId,other=state.winnerId&&!won;
+    document.body.classList.toggle('win',!!won);
+    $('msg').textContent=won?'¡Fuiste el primero!':other?'Ganó '+(state.winnerName||'otro jugador'):'Tocá la pantalla';
+    $('sub').textContent=won||other?'':'El primero en tocar se pone en verde';
+  }
+
+  function send(o){if(ws&&ws.readyState===1)ws.send(JSON.stringify(o))}
+
+  function connect(){
+    clearTimeout(retryTimer);
+    var url=(location.protocol==='https:'?'wss://':'ws://')+location.host;
+    ws=new WebSocket(url);
+    ws.onopen=function(){
+      connected=true;retry=0;ready=false;
+      $('note').textContent='';
+      send({type:'join',room:code,name:myName,id:myId});
+    };
+    ws.onmessage=function(ev){
+      var m;try{m=JSON.parse(ev.data)}catch(e){return}
+      if(m.type!=='state')return;
+      var prev=state;
+      state={round:m.round,winnerId:m.winnerId,winnerName:m.winnerName};
+      $('count').textContent=m.players;
+      if(!ready){ready=true}
+      else if(state.winnerId&&!(prev.winnerId===state.winnerId&&prev.round===state.round)){
+        if(state.winnerId===myId){sndWin();vib([60,40,120])}else{sndLose();vib(40)}
+      }
+      render();
+    };
+    ws.onclose=function(){
+      connected=false;
+      if(!inRoom)return;
+      $('note').textContent='Reconectando…';
+      retry=Math.min(retry+1,6);
+      retryTimer=setTimeout(connect,Math.min(500*retry,3000));
+    };
+    ws.onerror=function(){try{ws.close()}catch(e){}};
+  }
+
+  function enter(c){
+    var name=$('name').value.trim().slice(0,20);
+    c=(c||'').toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,8);
+    $('err').textContent='';
+    if(!name){$('err').textContent='Poné tu nombre';return}
+    if(!c){$('err').textContent='Poné un código de sala';return}
+    unlock();
+    myName=name;store.set('buzz-name',name);
+    code=c;inRoom=true;ready=false;
+    state={round:0,winnerId:null,winnerName:''};
+    if(location.hash!=='#'+code)location.hash=code;
+    $('code').textContent=code;
+    $('lobby').hidden=true;$('game').hidden=false;
+    $('note').textContent='Conectando…';
+    render();
+    if(ws&&ws.readyState<=1){ws.onclose=null;try{ws.close()}catch(e){}}
+    connect();
+  }
+
+  function leaveRoom(){
+    inRoom=false;clearTimeout(retryTimer);
+    if(ws){ws.onclose=null;try{ws.close()}catch(e){}}
+    ws=null;code='';
+    state={round:0,winnerId:null,winnerName:''};
+    document.body.classList.remove('win');
+    $('game').hidden=true;$('lobby').hidden=false;
+  }
+
+  document.addEventListener('pointerdown',function(e){
+    unlock();
+    if(!inRoom||$('game').hidden)return;
+    if(e.target.closest&&e.target.closest('button,input'))return;
+    if(connected&&!state.winnerId)send({type:'press'});
+  });
+  $('join').addEventListener('click',function(){enter($('codeIn').value)});
+  $('create').addEventListener('click',function(){
+    var al='ABCDEFGHJKLMNPQRSTUVWXYZ',c='';
+    for(var i=0;i<4;i++)c+=al[Math.floor(Math.random()*al.length)];
+    $('codeIn').value=c;enter(c);
+  });
+  $('reset').addEventListener('click',function(){send({type:'reset'})});
+  $('leave').addEventListener('click',function(){location.hash='';leaveRoom()});
+  window.addEventListener('hashchange',function(){
+    var h=location.hash.replace('#','').toUpperCase();
+    if(!h){if(inRoom)leaveRoom();return}
+    if(h!==code){$('codeIn').value=h;if(inRoom&&$('name').value.trim())enter(h)}
+  });
+  var h0=location.hash.replace('#','').toUpperCase();
+  if(h0)$('codeIn').value=h0;
+})();
+</script>
+</body>
+</html>
